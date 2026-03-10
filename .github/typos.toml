@@ -1,0 +1,17 @@
+[files]
+extend-exclude = [
+    "*.csv",
+    "*.svg",
+    "*.png",
+    "*.jpg",
+    "*.jpeg",
+    "*.gif",
+    "*.pdf",
+    "*.zip",
+    "*.lock",
+    "*.yml",
+    "*.yaml",
+]
+
+[default.extend-words]
+Hashi="Hashi"
