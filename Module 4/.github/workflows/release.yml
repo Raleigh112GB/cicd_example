@@ -1,0 +1,65 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*.*.*'
+  workflow_dispatch:
+    inputs:
+      version:
+        description: 'Version tag to release (e.g. v1.2.3)'
+        required: true
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+permissions:
+  contents: write
+  packages: write
+
+jobs:
+  release:
+    name: Build & Publish Release
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v6
+        with:
+          fetch-depth: 0
+
+      - name: Set up Java 21
+        uses: actions/setup-java@v5
+        with:
+          java-version: '21'
+          distribution: temurin
+          cache: maven
+
+      - name: Build release JAR
+        run: ./mvnw --no-transfer-progress package -DskipTests
+
+      - name: Determine release tag
+        id: determine_tag
+        run: |
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+            VERSION_INPUT="${{ github.event.inputs.version }}"
+            if ! echo "$VERSION_INPUT" | grep -Eq '^v[0-9]+\.[0-9]+\.[0-9]+$'; then
+              echo "Invalid version '$VERSION_INPUT'. Expected format v*.*.* (e.g. v1.2.3)." >&2
+              exit 1
+            fi
+            git fetch --tags --force
+            if ! git rev-parse "$VERSION_INPUT" >/dev/null 2>&1; then
+              echo "Tag '$VERSION_INPUT' does not exist in the repository." >&2
+              exit 1
+            fi
+            echo "tag=$VERSION_INPUT" >> "$GITHUB_OUTPUT"
+          else
+            echo "tag=${GITHUB_REF_NAME}" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Create GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          files: target/fidzulu-api.jar
+          generate_release_notes: true
+          tag_name: ${{ steps.determine_tag.outputs.tag }}

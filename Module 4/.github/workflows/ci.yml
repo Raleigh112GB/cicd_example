@@ -1,0 +1,178 @@
+name: CI — Build, Test & Coverage
+
+on:
+  pull_request:
+    branches: [main, dev]
+  push:
+    branches: [main, dev]
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+  checks: write        # required to publish test results as PR check
+  pull-requests: write # required to post coverage comment on PRs
+
+jobs:
+  build-test-coverage:
+    name: Build, Test & JaCoCo Coverage
+    runs-on: ubuntu-latest
+
+    env:
+      # HSQLDB in-memory datasource — no real Oracle DB needed in CI
+      SPRING_DATASOURCE_URL: jdbc:hsqldb:mem:testdb;DB_CLOSE_DELAY=-1
+      SPRING_DATASOURCE_DRIVER_CLASS_NAME: org.hsqldb.jdbc.JDBCDriver
+      SPRING_DATASOURCE_USERNAME: sa
+      SPRING_DATASOURCE_PASSWORD: ''
+      MYBATIS_MAPPER_LOCATIONS: classpath*:com/fidzulu/integration/mapper/*.xml
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v6
+
+      - name: Set up Java 21
+        uses: actions/setup-java@v5
+        with:
+          java-version: '21'
+          distribution: temurin
+          cache: maven
+
+      # ── Spotless formatting check ─────────────────────────────────────────
+      - name: Spotless (Java formatting check)
+        run: ./mvnw --no-transfer-progress spotless:check
+
+      # ── Checkstyle ────────────────────────────────────────────────────────
+      - name: Checkstyle (Java linting)
+        run: ./mvnw --no-transfer-progress checkstyle:check
+
+      # ── Full Maven verify lifecycle ───────────────────────────────────────
+      # Runs: validate → compile → test → package → verify
+      # This ensures:
+      #   - JaCoCo agent is attached (prepare-agent @ initialize)
+      #   - Tests execute and coverage is recorded (test phase)
+      #   - JaCoCo HTML + XML report generated (jacoco:report @ test)
+      #   - 75% line + branch coverage enforced (jacoco:check @ verify)
+      - name: Build, test & enforce coverage (mvn verify)
+        run: |
+          ./mvnw --no-transfer-progress verify \
+            -Dspring.profiles.active=test
+
+      # ── Publish JUnit test results as a PR check ──────────────────────────
+      - name: Publish JUnit test results
+        if: always()
+        uses: dorny/test-reporter@v1
+        with:
+          name: JUnit Test Results
+          path: target/surefire-reports/*.xml
+          reporter: java-junit
+          fail-on-error: true
+
+      # ── Upload JaCoCo XML for downstream tooling ──────────────────────────
+      - name: Upload JaCoCo coverage report (XML)
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: jacoco-coverage-report
+          path: |
+            target/site/jacoco/jacoco.xml
+            target/site/jacoco/index.html
+          retention-days: 14
+
+      # ── Upload Surefire reports ───────────────────────────────────────────
+      - name: Upload Surefire test reports
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: surefire-test-results
+          path: target/surefire-reports/
+          retention-days: 7
+
+      # ── Post coverage summary as PR comment ───────────────────────────────
+      - name: Add coverage summary to PR
+        if: github.event_name == 'pull_request'
+        uses: madrapps/jacoco-report@v1.7.2
+        with:
+          paths: ${{ github.workspace }}/target/site/jacoco/jacoco.xml
+          token: ${{ secrets.GITHUB_TOKEN }}
+          title: JaCoCo Coverage Report
+          min-coverage-overall: 75
+          min-coverage-changed-files: 75
+          update-comment: true
+
+  # ── Bruno e2e API tests (Docker Compose + Oracle XE) ────────────────────
+  bruno-e2e:
+    name: Bruno API Tests (e2e)
+    if: github.event_name == 'push'   # only on merge, not on PRs
+    runs-on: ubuntu-latest
+    needs: build-test-coverage
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v6
+
+      - name: Set up Java 21
+        uses: actions/setup-java@v5
+        with:
+          java-version: '21'
+          distribution: temurin
+          cache: maven
+
+      - name: Build JAR (skip tests — already passed)
+        run: ./mvnw --no-transfer-progress package -DskipTests
+
+      - name: Start Oracle + App (Docker Compose)
+        run: docker compose -f docker-compose.e2e.yml up -d --build --wait
+        timeout-minutes: 10
+
+      - name: Wait for app health endpoint
+        run: |
+          echo "Waiting for application to become healthy..."
+          for i in $(seq 1 60); do
+            if curl -sf http://localhost:8080/api/v1/health > /dev/null 2>&1; then
+              echo "Application is ready."
+              exit 0
+            fi
+            sleep 3
+          done
+          echo "Application failed to start."
+          docker compose -f docker-compose.e2e.yml logs app
+          exit 1
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v6
+        with:
+          node-version: '20'
+
+      - name: Install Bruno CLI
+        run: npm install -g @usebruno/cli
+
+      - name: Run Bruno collection
+        working-directory: collections
+        run: bru run --env SERVER --reporter-junit ../target/bruno-results.xml
+
+      - name: Docker Compose logs (on failure)
+        if: failure()
+        run: docker compose -f docker-compose.e2e.yml logs
+
+      - name: Tear down Docker Compose
+        if: always()
+        run: docker compose -f docker-compose.e2e.yml down -v
+
+      - name: Publish Bruno e2e test results
+        if: always()
+        uses: dorny/test-reporter@v1
+        with:
+          name: Bruno e2e Test Results
+          path: target/bruno-results.xml
+          reporter: java-junit
+          fail-on-error: true
+
+      - name: Upload Bruno test report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: bruno-e2e-results
+          path: target/bruno-results.xml
+          retention-days: 7

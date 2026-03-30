@@ -1,0 +1,31 @@
+name: Check PR Source Branch
+
+on:
+  pull_request:
+    branches: [main]
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  check-source:
+    name: Verify PR to main is from dev
+    if: >-
+      ${{
+        github.event.pull_request.user.login != 'dependabot[bot]' &&
+        github.event.pull_request.user.login != 'app/dependabot'
+      }}
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check source branch
+        run: |
+          if [ "${{ github.head_ref }}" != "dev" ] || [ "${{ github.event.pull_request.head.repo.full_name }}" != "${{ github.repository }}" ]; then
+            echo "Error: PRs to main must come from the dev branch in the same repository"
+            echo "Your PR source branch: ${{ github.head_ref }}"
+            echo "Your PR source repository: ${{ github.event.pull_request.head.repo.full_name }}"
+            echo "Required source branch: dev"
+            echo "Required source repository: ${{ github.repository }}"
+            exit 1
+          fi
+          echo "PR source branch and repository are valid - check passed"
